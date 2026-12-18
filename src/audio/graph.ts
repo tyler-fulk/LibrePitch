@@ -53,7 +53,12 @@ export function createDelayReverb(ctx: BaseAudioContext): { send: GainNode; bus:
   bus.gain.value = 1;
 
   const feedbackGain = ctx.createGain();
-  feedbackGain.gain.value = 0.22;
+  // Keep the feedback loop stable. The four parallel delays can add up almost
+  // in phase (gain of nearly 4) around 3-3.5 kHz, and the lowpass below has a
+  // small boost there (about 1.2x, because Q is in dB for lowpass filters).
+  // With 0.22 the loop gain exceeds 1 at 48 kHz, so a ~3.5 kHz tone grows until
+  // it clips into loud screeching. 0.15 keeps the worst-case loop gain near 0.72.
+  feedbackGain.gain.value = 0.15;
 
   const dampen = ctx.createBiquadFilter();
   dampen.type = 'lowpass';
@@ -71,6 +76,22 @@ export function createDelayReverb(ctx: BaseAudioContext): { send: GainNode; bus:
   return { send, bus };
 }
 
+/**
+ * Fixed pseudo-random generator (mulberry32). Using a fixed seed makes the
+ * convolution reverb's impulse response the same every time it is built, so
+ * playback and export (and each export chunk) sound the same.
+ */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 /** Original reverb: ConvolverNode with generated room IR. Dry/wet blend (dry reduced as reverb increases). Same interface as delay reverb. */
 export function createOriginalReverb(ctx: BaseAudioContext): { send: GainNode; bus: GainNode } {
   const send = ctx.createGain();
@@ -80,9 +101,10 @@ export function createOriginalReverb(ctx: BaseAudioContext): { send: GainNode; b
   const irBuffer = ctx.createBuffer(1, length, ctx.sampleRate);
   const channel = irBuffer.getChannelData(0);
   const decay = 2.5;
+  const rand = mulberry32(0x5eed);
   for (let i = 0; i < length; i++) {
     const t = i / ctx.sampleRate;
-    channel[i] = (Math.random() * 2 - 1) * Math.exp(-t * decay);
+    channel[i] = (rand() * 2 - 1) * Math.exp(-t * decay);
   }
 
   const convolver = ctx.createConvolver();

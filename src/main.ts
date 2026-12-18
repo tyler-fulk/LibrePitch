@@ -496,6 +496,20 @@ async function loadFile(file: File): Promise<void> {
   const isM4A = ext === 'm4a' || ext === 'mp4' || (file.type || '').includes('mp4');
 
   if (isM4A) {
+    // Prefer decoding to an AudioBuffer so export and BPM work. AAC (and ALAC in
+    // Safari) M4A files decode fine with decodeAudioData; the media-element path
+    // below disables export. Fall back to it only if decoding fails.
+    try {
+      const [audioBuffer, metadata] = await Promise.all([
+        decodeAudioFile(file),
+        extractMetadata(file),
+      ]);
+      applyDecodedBuffer(file, audioBuffer, metadata);
+      return;
+    } catch {
+      // Not decodable by the browser; try the playback-only path.
+    }
+
     try {
       await loadFileViaMediaElement(file);
       return;

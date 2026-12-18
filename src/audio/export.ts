@@ -1,5 +1,6 @@
 import type { AudioGraphState } from './graph';
 import { createDelayReverb, createOriginalReverb } from './graph';
+import { getAudioContext } from './decode';
 import type { Metadata } from '../metadata/extract';
 import MP3Tag from 'mp3tag.js';
 
@@ -49,6 +50,8 @@ export function triggerDownload(blob: Blob, filename: string): void {
 
 const RENDER_CHUNK_SECONDS = 60;
 const DELAY_REVERB_SINGLE_PASS_MAX_SECONDS = 4 * 60;
+/** Seconds of preceding audio rendered before each chunk so effect state carries over. */
+const EFFECT_PREROLL_SECONDS = 3;
 
 async function yieldToMain(): Promise<void> {
   await new Promise((r) => setTimeout(r, 0));
@@ -155,16 +158,25 @@ async function renderOffline(
       const outputStart = chunkStarts[i];
       const outputEnd = Math.min(outputStart + RENDER_CHUNK_SECONDS, duration);
       const chunkDuration = outputEnd - outputStart;
-      const sourceOffset = outputStart * effectiveRate;
-      const sourceDuration = chunkDuration * effectiveRate;
 
+      // Warm up filters and reverb before this chunk: render a few seconds of
+      // audio from before the chunk start, then drop that part. Without this,
+      // every chunk starts with empty delay lines and reset filters, which
+      // causes a jump/click at each 60 s boundary and loses the reverb tail.
+      const preroll = Math.min(EFFECT_PREROLL_SECONDS, outputStart);
+      const prerollFrames = Math.round(preroll * sampleRate);
       const chunkFrames = Math.ceil(chunkDuration * sampleRate);
-      const offline = new OfflineAudioContext(channels, chunkFrames, sampleRate);
+
+      const sourceOffset = (outputStart - prerollFrames / sampleRate) * effectiveRate;
+      const sourceDuration = ((prerollFrames + chunkFrames) / sampleRate) * effectiveRate;
+
+      const offline = new OfflineAudioContext(channels, prerollFrames + chunkFrames, sampleRate);
 
       const { source } = buildEffectGraph(offline, buffer, state);
       source.start(0, sourceOffset, sourceDuration);
 
-      const chunk = await offline.startRendering();
+      const renderedWithPreroll = await offline.startRendering();
+      const chunk = sliceAudioBuffer(renderedWithPreroll, prerollFrames, chunkFrames, channels, sampleRate);
       renderedChunks.push(chunk);
 
       const percent = Math.round(((i + 1) / chunkStarts.length) * 100);
@@ -182,13 +194,30 @@ async function renderOffline(
   }
 }
 
+function sliceAudioBuffer(
+  buffer: AudioBuffer,
+  startFrame: number,
+  frameCount: number,
+  channels: number,
+  sampleRate: number
+): AudioBuffer {
+  const length = Math.max(1, Math.min(frameCount, buffer.length - startFrame));
+  const result = new OfflineAudioContext(channels, length, sampleRate).createBuffer(channels, length, sampleRate);
+  for (let ch = 0; ch < channels; ch++) {
+    result.getChannelData(ch).set(buffer.getChannelData(ch).subarray(startFrame, startFrame + length));
+  }
+  return result;
+}
+
 function concatenateAudioBuffers(
   buffers: AudioBuffer[],
   channels: number,
   sampleRate: number
 ): AudioBuffer {
   const totalLength = buffers.reduce((acc, b) => acc + b.length, 0);
-  const result = new AudioContext().createBuffer(channels, totalLength, sampleRate);
+  // Reuse the shared AudioContext. Creating a new AudioContext on every chunked
+  // export leaks contexts (never closed), which can hit Safari's context limit.
+  const result = getAudioContext().createBuffer(channels, totalLength, sampleRate);
 
   for (let ch = 0; ch < channels; ch++) {
     const out = result.getChannelData(ch);
